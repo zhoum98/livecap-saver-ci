@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    name: Build Windows release
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          $package = "livecap-saver-$version-windows-x86_64"
+          New-Item -ItemType Directory -Path "dist/$package" -Force | Out-Null
+          Copy-Item "target/release/livecap-saver.exe" "dist/$package/"
+          Copy-Item "README.md", "CHANGELOG.md", "LICENSE" "dist/$package/"
+          Compress-Archive -Path "dist/$package" -DestinationPath "dist/$package.zip"
+          $hash = (Get-FileHash "dist/$package.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $package.zip" | Set-Content "dist/$package.zip.sha256" -Encoding ascii
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ github.ref_name }}"
+          $package = "livecap-saver-$version-windows-x86_64"
+          gh release create $version `
+            "dist/$package.zip" `
+            "dist/$package.zip.sha256" `
+            --verify-tag `
+            --title "Livecap Saver $version" `
+            --generate-notes
