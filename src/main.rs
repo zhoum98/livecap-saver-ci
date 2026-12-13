@@ -36,23 +36,59 @@ fn run() -> Result<(), String> {
 
     println!("输出目录：{}", config.output_dir.display());
     println!("正在启动采集，请先按 Win + Ctrl + L 开启 Windows 实时字幕。");
-    println!("采集过程中按 Enter 或 Ctrl+C 停止。\n");
+    println!("采集过程中：输入 p 暂停，输入 r 继续，按 Enter 或 Ctrl+C 停止。\n");
 
     let stop = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let signal_stop = Arc::clone(&stop);
     ctrlc::set_handler(move || signal_stop.store(true, Ordering::Relaxed))
         .map_err(|error| format!("无法注册 Ctrl+C 处理程序：{error}"))?;
 
+    // 键盘命令线程：p 暂停、r 继续、Enter/Ctrl+C 停止。
+    // Ctrl+C 由上面的 handler 处理；这里读取标准输入的每一行命令。
     let input_stop = Arc::clone(&stop);
+    let input_paused = Arc::clone(&paused);
     thread::spawn(move || {
+        let stdin = io::stdin();
         let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
-        input_stop.store(true, Ordering::Relaxed);
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) => {
+                    // 标准输入关闭（如重定向场景），视为停止信号
+                    input_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Ok(_) => {
+                    let command = line.trim().to_ascii_lowercase();
+                    match command.as_str() {
+                        "" | "q" | "quit" | "exit" => {
+                            input_stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        "p" | "pause" | "暂停" => {
+                            input_paused.store(true, Ordering::Relaxed);
+                        }
+                        "r" | "resume" | "继续" => {
+                            input_paused.store(false, Ordering::Relaxed);
+                        }
+                        _ => {
+                            println!("未知命令：{}（p 暂停 / r 继续 / Enter 停止）", line.trim());
+                        }
+                    }
+                }
+                Err(_) => {
+                    input_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
     });
 
     let (sender, receiver) = mpsc::channel();
     let worker_stop = Arc::clone(&stop);
-    thread::spawn(move || capture::run(config, worker_stop, sender));
+    let worker_paused = Arc::clone(&paused);
+    thread::spawn(move || capture::run(config, worker_stop, worker_paused, sender));
 
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
@@ -61,7 +97,9 @@ fn run() -> Result<(), String> {
                     println!("写入文件：{}", path.display());
                 }
             }
-            Ok(CaptureEvent::Status(status)) => eprintln!("状态：{status}"),
+            Ok(CaptureEvent::Status(status)) => println!("状态：{status}"),
+            Ok(CaptureEvent::Paused) => println!("已暂停：继续运行但停止写入新字幕，输入 r 恢复记录。"),
+            Ok(CaptureEvent::Resumed) => println!("已继续：以最新字幕为基线，恢复记录。"),
             Ok(CaptureEvent::Caption { timestamp, text }) => {
                 println!("[{timestamp}] {text}");
             }
@@ -168,21 +206,21 @@ fn read_line() -> Result<String, String> {
     Ok(input.trim().to_owned())
 }
 
+/// 默认输出目录：固定为 D:\livecap-saver\livecap-saver-log。
+/// 目录不存在时由 run() 中的 create_dir_all 自动创建，确保字幕写入该路径。
 fn default_output_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .map(|path| path.join("Downloads"))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    PathBuf::from(r"D:\livecap-saver\livecap-saver-log")
 }
 
 fn print_help() {
     println!(
         "Windows 实时字幕保存器\n\n\
          用法：\n  livecap-saver [输出目录] [选项]\n\n\
-         选项：\n  -o, --output <目录>       TXT 输出目录\n  \
+         选项：\n  -o, --output <目录>       TXT 输出目录，默认 D:\\livecap-saver\\livecap-saver-log\n  \
          -f, --format <格式>      both、plain 或 timestamped\n  \
          --buffer-size <字符数>   无标点时的缓冲上限，默认 1024\n  \
          -h, --help               显示帮助\n\n\
+         运行中命令：p / pause 暂停，r / resume 继续，Enter 或 Ctrl+C 停止。\n\
          不提供参数时，程序会交互式询问输出目录和格式。"
     );
 }
