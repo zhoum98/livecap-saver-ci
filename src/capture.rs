@@ -42,18 +42,28 @@ pub struct CaptureConfig {
 pub enum CaptureEvent {
     Started(Vec<PathBuf>),
     Status(String),
+    /// 已进入暂停：程序继续运行，但停止写入新字幕。
+    Paused,
+    /// 已恢复记录。
+    Resumed,
     Caption { timestamp: String, text: String },
     Stopped(Result<(), String>),
 }
 
-pub fn run(config: CaptureConfig, stop: Arc<AtomicBool>, sender: Sender<CaptureEvent>) {
-    let result = run_inner(config, &stop, &sender).map_err(|error| error.to_string());
+pub fn run(
+    config: CaptureConfig,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    sender: Sender<CaptureEvent>,
+) {
+    let result = run_inner(config, &stop, &paused, &sender).map_err(|error| error.to_string());
     let _ = sender.send(CaptureEvent::Stopped(result));
 }
 
 fn run_inner(
     config: CaptureConfig,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     sender: &Sender<CaptureEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session = Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -85,11 +95,37 @@ fn run_inner(
     let mut baseline_initialized = false;
     let mut reported_missing = false;
     let mut segmenter = PunctuationSegmenter::with_capacity(config.buffer_size);
+    // 记录上一轮循环是否为暂停态，用于只在状态“切换”时发通知/刷写尾部。
+    let mut was_paused = paused.load(Ordering::Relaxed);
+    if was_paused {
+        let _ = sender.send(CaptureEvent::Paused);
+    }
 
     while !stop.load(Ordering::Relaxed) {
+        let is_paused = paused.load(Ordering::Relaxed);
+
+        // 暂停/继续状态切换：暂停时把已有缓冲刷入文件，保证不丢失已采集内容。
+        // 基线在暂停期间持续滚动更新，因此继续后只记录“新的增量”。
+        if is_paused != was_paused {
+            if is_paused {
+                // 进入暂停：把暂停前已采集但尚未成句的缓冲刷入文件，保证不丢失；
+                // 注意这里不清空基线，暂停期间仍会滚动更新它。
+                if let Some(segment) = segmenter.finish() {
+                    write_segment(&segment, &mut plain, &mut timestamped, sender)?;
+                }
+                let _ = sender.send(CaptureEvent::Paused);
+            } else {
+                // 恢复：基线在暂停期间已被持续更新为“当前屏幕文本”，
+                // 因此恢复后只会记录新的增量，既不重复也不丢失。
+                let _ = sender.send(CaptureEvent::Resumed);
+            }
+            reported_missing = false;
+            was_paused = is_paused;
+        }
+
         let pid = find_live_captions_process();
         if pid.is_none() {
-            if last_pid.take().is_some()
+            if !is_paused && last_pid.take().is_some()
                 && let Some(segment) = segmenter.finish()
             {
                 write_segment(&segment, &mut plain, &mut timestamped, sender)?;
@@ -108,7 +144,7 @@ fn run_inner(
 
         let pid = pid.expect("checked above");
         if last_pid != Some(pid) {
-            if last_pid.is_some()
+            if !is_paused && last_pid.is_some()
                 && let Some(segment) = segmenter.finish()
             {
                 write_segment(&segment, &mut plain, &mut timestamped, sender)?;
@@ -122,17 +158,21 @@ fn run_inner(
 
         match read_text_elements(&automation, pid) {
             Ok(current) => {
+                // 无论是否暂停都持续滚动更新基线：暂停期间把屏幕上出现的字幕
+                // 吸收进基线但不写入文件，这样恢复后不会把它们当作新增内容重复写入。
                 let first_scan = !baseline_initialized;
-                for (key, text) in &current {
-                    let delta = previous
-                        .get(key)
-                        .and_then(|old| extract_delta(old, text))
-                        .or_else(|| {
-                            (!first_scan && !previous.contains_key(key)).then(|| text.clone())
-                        });
-                    if let Some(delta) = delta.filter(|value| is_caption_text(value)) {
-                        for segment in segmenter.push(&delta) {
-                            write_segment(&segment, &mut plain, &mut timestamped, sender)?;
+                if !is_paused {
+                    for (key, text) in &current {
+                        let delta = previous
+                            .get(key)
+                            .and_then(|old| extract_delta(old, text))
+                            .or_else(|| {
+                                (!first_scan && !previous.contains_key(key)).then(|| text.clone())
+                            });
+                        if let Some(delta) = delta.filter(|value| is_caption_text(value)) {
+                            for segment in segmenter.push(&delta) {
+                                write_segment(&segment, &mut plain, &mut timestamped, sender)?;
+                            }
                         }
                     }
                 }
