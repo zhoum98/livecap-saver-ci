@@ -1,6 +1,7 @@
 name: Build Modified Exe
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
